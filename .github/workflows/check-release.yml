@@ -21,6 +21,10 @@ concurrency:
   group: check-release
   cancel-in-progress: false
 
+defaults:
+  run:
+    working-directory: server   # the script and state are inside the server/ folder
+
 jobs:
   check:
     runs-on: ubuntu-latest
