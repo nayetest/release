@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Check Expensify/App for a new staging release and push an alarm via FCM.
+"""Check Expensify/App for a new Deploy Checklist and push an alarm via FCM.
 
-A *new* staging release is a tag shaped like ``9.5.63-0-staging``: the build
-number after the dash is 0. Later builds of the same version (``-1-staging``,
-``-2-staging``...) are cherry-picks and are ignored.
+Each release cycle starts with OSBotify opening one "Deploy Checklist" issue
+labelled ``StagingDeployCash``. That new issue is the only thing that rings.
+Cherry-picks only edit the version inside the open issue, so they don't ring.
 
 Environment:
   GITHUB_TOKEN              Token for the GitHub API (Actions provides one).
   FCM_SERVICE_ACCOUNT_JSON  Firebase service-account key (JSON text).
   FCM_TOPIC                 FCM topic the app subscribes to (default: staging-releases).
   SOURCE_REPO               Repo to watch (default: Expensify/App).
-  STATE_FILE                Where the last seen tag is kept (default: state/last_release.txt).
+  STATE_FILE                Where the last seen issue number is kept (default: state/last_checklist.txt).
   TEST_ALARM                "true" to send a test alarm and do nothing else.
   DRY_RUN                   "true" to print what would happen without sending or saving.
 """
@@ -21,16 +21,19 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 SOURCE_REPO = os.environ.get("SOURCE_REPO", "Expensify/App")
-STATE_FILE = Path(os.environ.get("STATE_FILE", "state/last_release.txt"))
+STATE_FILE = Path(os.environ.get("STATE_FILE", "state/last_checklist.txt"))
 FCM_TOPIC = os.environ.get("FCM_TOPIC", "staging-releases")
 DRY_RUN = os.environ.get("DRY_RUN", "").lower() == "true"
 TEST_ALARM = os.environ.get("TEST_ALARM", "").lower() == "true"
 
-NEW_STAGING_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)-0-staging$")
+CHECKLIST_LABEL = "StagingDeployCash"
+CHECKLIST_AUTHOR = "OSBotify"
+VERSION_RE = re.compile(r"Release Version:\**\s*`?(\d+\.\d+\.\d+-\d+)")
 
 
 def log(msg: str) -> None:
@@ -44,18 +47,25 @@ def set_output(name: str, value: str) -> None:
             f.write(f"{name}={value}\n")
 
 
-def version_key(tag: str) -> tuple[int, int, int]:
-    m = NEW_STAGING_RE.match(tag)
-    if not m:
-        raise ValueError(f"not a new-staging tag: {tag}")
-    return tuple(int(x) for x in m.groups())  # type: ignore[return-value]
+def checklist_name(issue: dict) -> str:
+    """The version the checklist is for, or its title if the body has none."""
+    m = VERSION_RE.search(issue.get("body") or "")
+    return m.group(1) if m else issue["title"]
 
 
-def fetch_releases() -> list[dict]:
-    fixture = os.environ.get("RELEASES_FILE")  # for local testing only
+def fetch_checklists() -> list[dict]:
+    fixture = os.environ.get("CHECKLISTS_FILE")  # for local testing only
     if fixture:
         return json.loads(Path(fixture).read_text(encoding="utf-8"))
-    url = f"https://api.github.com/repos/{SOURCE_REPO}/releases?per_page=50"
+    query = urllib.parse.urlencode({
+        "labels": CHECKLIST_LABEL,
+        "creator": CHECKLIST_AUTHOR,
+        "state": "all",
+        "sort": "created",
+        "direction": "desc",
+        "per_page": 10,
+    })
+    url = f"https://api.github.com/repos/{SOURCE_REPO}/issues?{query}"
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "release-notifier",
@@ -69,23 +79,22 @@ def fetch_releases() -> list[dict]:
         return json.load(resp)
 
 
-def newest_staging_release(releases: list[dict]) -> dict | None:
-    candidates = [r for r in releases if NEW_STAGING_RE.match(r.get("tag_name", ""))]
-    if not candidates:
-        return None
-    return max(candidates, key=lambda r: version_key(r["tag_name"]))
+def newest_checklist(issues: list[dict]) -> dict | None:
+    # GitHub's issues API returns pull requests too; skip those.
+    candidates = [i for i in issues if "pull_request" not in i]
+    return max(candidates, key=lambda i: i["number"], default=None)
 
 
-def read_state() -> str | None:
+def read_state() -> int | None:
     if STATE_FILE.exists():
         value = STATE_FILE.read_text(encoding="utf-8").strip()
-        return value or None
+        return int(value) if value else None
     return None
 
 
-def write_state(tag: str) -> None:
+def write_state(number: int) -> None:
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(tag + "\n", encoding="utf-8")
+    STATE_FILE.write_text(f"{number}\n", encoding="utf-8")
 
 
 def fcm_access_token(service_account: dict) -> str:
@@ -144,45 +153,40 @@ def main() -> None:
         })
         return
 
-    releases = fetch_releases()
-    latest = newest_staging_release(releases)
+    latest = newest_checklist(fetch_checklists())
     if latest is None:
-        log("No '-0-staging' release found in the latest 50 releases.")
+        log(f"No {CHECKLIST_LABEL} issue found.")
         return
 
-    tag = latest["tag_name"]
+    number = latest["number"]
+    name = checklist_name(latest)
     last_seen = read_state()
-    log(f"Newest new-staging release: {tag} (published {latest.get('published_at')}); last seen: {last_seen}")
+    log(f"Newest checklist: #{number} for {name} (opened {latest['created_at']}); last seen: {last_seen}")
 
     if last_seen is None:
-        # First run: remember the current release without ringing, so setting
+        # First run: remember the current checklist without ringing, so setting
         # up doesn't set off an alarm for a release that's already out.
-        log("No saved state yet; saving the current release without alarming.")
+        log("No saved state yet; saving the current checklist without alarming.")
         if not DRY_RUN:
-            write_state(tag)
+            write_state(number)
             set_output("changed", "true")
         return
 
-    try:
-        is_newer = version_key(tag) > version_key(last_seen)
-    except ValueError:
-        is_newer = tag != last_seen
-
-    if not is_newer:
+    if number <= last_seen:
         log("Nothing new.")
         return
 
-    log(f"NEW staging release: {tag}")
+    log(f"NEW deploy checklist: #{number} for {name}")
     send_push({
         "type": "release",
-        "tag": tag,
-        "url": latest.get("html_url", f"https://github.com/{SOURCE_REPO}/releases"),
-        "published_at": latest.get("published_at") or "",
+        "tag": name,
+        "url": latest["html_url"],
+        "published_at": latest["created_at"],
     })
     if not DRY_RUN:
-        write_state(tag)
+        write_state(number)
         set_output("changed", "true")
-    set_output("tag", tag)
+    set_output("tag", name)
 
 
 if __name__ == "__main__":
