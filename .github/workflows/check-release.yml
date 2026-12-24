@@ -1,8 +1,12 @@
 name: Check for new staging release
 
 on:
+  # Main trigger: an external cron service (e.g. cron-job.org) calls the
+  # workflow_dispatch API every few minutes. See README "Step 2b".
+  # GitHub's own schedule is kept only as a backup: it is best-effort and
+  # often runs just a handful of times a day.
   schedule:
-    - cron: "*/10 * * * *"   # every 10 minutes (GitHub may start it a few minutes late)
+    - cron: "7,37 * * * *"
   workflow_dispatch:
     inputs:
       test_alarm:
@@ -11,15 +15,11 @@ on:
         default: false
 
 permissions:
-  contents: write   # to commit the last seen release tag
+  contents: write   # to commit the last seen checklist number
 
 concurrency:
   group: check-release
   cancel-in-progress: false
-
-defaults:
-  run:
-    working-directory: server   # your files are inside the server/ folder
 
 jobs:
   check:
@@ -35,7 +35,7 @@ jobs:
       - name: Install dependencies
         run: pip install --quiet google-auth requests
 
-      - name: Check releases and notify
+      - name: Check for a new deploy checklist and notify
         id: check
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -43,11 +43,11 @@ jobs:
           TEST_ALARM: ${{ inputs.test_alarm || 'false' }}
         run: python scripts/check_release.py
 
-      - name: Save last seen release
+      - name: Save last seen checklist
         if: steps.check.outputs.changed == 'true'
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add state/last_release.txt
-          git commit -m "Last seen staging release: $(cat state/last_release.txt)"
+          git add state/last_checklist.txt
+          git commit -m "Last seen deploy checklist: #$(cat state/last_checklist.txt)"
           git push
